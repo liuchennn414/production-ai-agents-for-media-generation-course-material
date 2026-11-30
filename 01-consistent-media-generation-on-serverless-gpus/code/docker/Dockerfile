@@ -19,9 +19,9 @@ RUN pip install -r /app/requirements.txt
 # ../assets. /data is where the Job mounts your bucket: inputs you upload, outputs it writes.
 RUN mkdir -p /cache /data
 
-COPY code/common.py code/models.py code/batch_inference.py /app/
-COPY assets/kids.csv assets/4_jingle.mp3 /assets/
+COPY code/common.py code/models.py code/batch_inference.py code/homework1.py /app/
+COPY assets/homework1.csv /assets/
 COPY assets/fonts /assets/fonts
 
-ENTRYPOINT ["python", "/app/batch_inference.py"]
-CMD ["--n", "1", "--out", "/data/run"]
+ENTRYPOINT ["python", "/app/homework1.py"]
+CMD ["run", "--input-csv", "/data/inputs/homework1.csv"]

@@ -15,6 +15,12 @@ In a Job, /data is your bucket: the kids' profiles come from it and the cards go
 The clip step runs Wan2.2 image-to-video, the largest model here: the full pipeline needs an H100.
 The pipeline is deterministic: nothing judges or retries. Resuming after a preempted GPU is
 Module 3. Adapted from https://github.com/mnrozhkov/santa-scale-challenge.
+
+新手阅读提示：
+- 插画由 Sana 生成；静态卡片是 Pillow 把插画、名字和祝福语排版出来，不是另一个生成模型。
+- 视频片段由 Wan2.2 根据插画生成；问候语由 Kokoro 转成语音。
+- 音乐不是本脚本生成的：mix 步骤读取 assets/4_jingle.mp3（或对应 mood 的现有 mp3），再和视频、语音合成。
+- Job 会按步骤处理整批孩子：每个模型加载一次，再为所有孩子生成对应文件。
 """
 
 from __future__ import annotations
@@ -46,16 +52,22 @@ if TYPE_CHECKING:
     from diffusers import SanaPipeline, WanImageToVideoPipeline
     from kokoro import KPipeline
 
-ASSETS = Path(__file__).resolve().parent.parent / "assets"  # data and media of this module
-KIDS_CSV = ASSETS / "kids.csv"  # id,name,age,wishlist,wish,greeting,prompt: 200 kids, Emma first
+# 课程素材目录：Job image 里也会把这些文件复制到 /assets。
+ASSETS = Path(__file__).resolve().parent.parent / "assets"
+# CSV 每行是一位孩子；必需列包括 id、name、age、wishlist、wish、greeting、prompt。
+KIDS_CSV = ASSETS / "kids.csv"
 FONTS = ASSETS / "fonts"
+# mix 步骤的默认背景音乐；如果有 assets/<mood>.mp3，会优先使用那首。
 DEFAULT_TRACK = ASSETS / "4_jingle.mp3"
 
+# 最终静态卡片的宽、高，单位是像素。
 CARD_SIZE = (1024, 1224)
-# Where the illustration sits on the card: x, y, width, height. The clip's 832x480 shape,
-# so the mix step can play the clip in the same place without cropping it.
+# 插画在卡片上的位置：(左边距, 上边距, 宽, 高)。这个区域采用视频片段的长宽比，
+# 这样 mix 时可以把动画放回插画位置。
 SLOT = (40, 40, 944, 544)
-MUSIC_VOLUME = 0.2  # the music sits under the voice
+# 背景音乐音量调低，让问候语更清楚。
+MUSIC_VOLUME = 0.2
+# 交给视频模型的动作描述：它会尝试让静态插画产生轻微动态。
 MOTION = (
     "Gentle storybook motion: a slow camera drift across the illustration, softly falling snow "
     "and warm twinkling lights. No people, no faces, no text, no letters, no watermarks."
@@ -74,7 +86,7 @@ def log(message: str) -> None:
 
 
 class Step(StrEnum):
-    """The pipeline's steps, in the order run() does them."""
+    """可单独选择的 pipeline 步骤；默认按 run() 中的顺序执行全部六步。"""
 
     TEXT = "text"
     ILLUSTRATION = "illustration"
@@ -88,7 +100,7 @@ Mood = Literal["warm", "playful", "dreamy", "adventurous", "cozy", "magical", "j
 
 
 class KidProfile(BaseModel):
-    """One row of kids.csv. The wish, greeting and illustration prompt are already written."""
+    """kids.csv 的一行资料。祝福语、问候语和插画 prompt 已经写好，不在这里调用语言模型。"""
 
     id: str
     name: str
@@ -100,7 +112,7 @@ class KidProfile(BaseModel):
 
 
 class CardText(BaseModel):
-    """Everything the later steps need for one kid; saved as cards/<id>/card.json."""
+    """后续步骤需要的文字资料；写入 cards/<id>/card.json，供本地步骤间传递。"""
 
     kid: KidProfile
     gifts: list[str] = Field(min_length=1, max_length=5)
@@ -111,9 +123,11 @@ class CardText(BaseModel):
 
 
 class StepMetrics(BaseModel):
-    """Timings for one pipeline step across the batch."""
+    """一个步骤在整批任务中的计时：模型加载一次，每位孩子各记录一次生成耗时。"""
 
+    # 没有模型的 CPU 步骤为 None；有模型的步骤记录一次加载（通常也包括下载）时间。
     load_s: float | None = None
+    # kid_id -> 该孩子完成这个步骤所花的秒数。
     latency_s: dict[str, float] = Field(default_factory=dict)
 
     @computed_field
@@ -135,11 +149,10 @@ class Billing(StrEnum):
 
 
 class RunMetrics(BaseModel):
-    """Whole-run timings written to <out>/metrics_batch.json.
+    """整次 Job 的摘要，最后写入 <out>/metrics_batch.json。
 
-    gpu is the CUDA device name. region, platform, preset and billing are the Job's
-    choices, passed in on the command line: a Job does not return them to the container,
-    and it does not return the hourly price.
+    GPU 名称由运行中的 CUDA 设备读取。region、platform、preset 和 billing
+    需要由创建 Job 的命令传进来；小时价格不由 Job 自动提供。
     """
 
     n: int
@@ -156,14 +169,14 @@ class RunMetrics(BaseModel):
 
 
 def load_kids(n: int, path: Path = KIDS_CSV) -> list[KidProfile]:
-    """The first n kid profiles from the CSV."""
+    """读取 CSV 前 n 行并验证字段；--n 10 就是前十位，不是随机抽样。"""
     with path.open(newline="", encoding="utf-8") as f:
         rows = list(csv.DictReader(f))
     return [KidProfile.model_validate(row) for row in rows[:n]]
 
 
 def read_card(folder: Path) -> CardText:
-    """The card text that step 1 saved in a kid's folder."""
+    """读取 text 步骤保存的 card.json，恢复成后续步骤使用的 CardText。"""
     return CardText.model_validate_json((folder / "card.json").read_text())
 
 
@@ -171,7 +184,7 @@ def read_card(folder: Path) -> CardText:
 
 
 def write_text(kid: KidProfile) -> CardText:
-    """Copy the wish, greeting and illustration prompt from the kid's row into card.json."""
+    """整理 CSV 里已有的文字资料；这里只复制/清理文字，不生成新文字。"""
     return CardText(
         kid=kid,
         gifts=[kid.wishlist],
@@ -186,14 +199,15 @@ def write_text(kid: KidProfile) -> CardText:
 
 
 def load_image_model() -> SanaPipeline:
-    """Sana on the GPU, pinned to one Hub commit (models.SANA)."""
+    """加载 Sana 插画模型到 GPU；模型版本和生成参数集中定义在 models.py。"""
     return load_pipeline(SANA)
 
 
 def draw_illustration(pipe: SanaPipeline, prompt: str) -> Image.Image:
-    """One illustration with the lesson's Sana settings and seed."""
+    """真正生成插画的函数：给 Sana 一段 prompt，返回一张 PIL 图片。"""
     import torch  # GPU-only package: imported where it's needed
 
+    # 固定 seed 和模型设置，便于在相同环境下复现结果。
     generator = torch.Generator(device="cuda").manual_seed(SANA.seed)
     return pipe(prompt=prompt, **SANA.params, generator=generator).images[0]
 
@@ -202,9 +216,10 @@ def draw_illustration(pipe: SanaPipeline, prompt: str) -> Image.Image:
 
 
 def render_card(illustration: Image.Image, card: CardText) -> Image.Image:
-    """A 1024x1224 card: the illustration on top, then the kid's name and the wish."""
+    """用 Pillow 合成静态卡片：上方放插画，下方排孩子名字和祝福语；不调用生成模型。"""
     x, y, width, height = SLOT
     image = Image.new("RGB", CARD_SIZE, "#fffaf2")
+    # 将插画裁切/缩放到卡片预留区域，再画上文字。
     image.paste(ImageOps.fit(illustration.convert("RGB"), (width, height)), (x, y))
     draw = ImageDraw.Draw(image)
     title = ImageFont.truetype(str(FONTS / "Inter-Bold.ttf"), 64)
@@ -229,7 +244,10 @@ def render_card(illustration: Image.Image, card: CardText) -> Image.Image:
 
 @contextmanager
 def staged(out: Path) -> Iterator[Path]:
-    """Write to local disk first, then copy once to `out` (bucket mounts reject random-write seeks)."""
+    """先写本地临时文件，完成后再复制到 out。
+
+    bucket 挂载不适合需要回头修改文件头的写入方式；WAV/MP4 完成后再一次性复制。
+    """
     with tempfile.NamedTemporaryFile(suffix=out.suffix) as tmp:
         path = Path(tmp.name)
         yield path
@@ -240,7 +258,7 @@ def staged(out: Path) -> Iterator[Path]:
 
 
 def load_video_model() -> WanImageToVideoPipeline:
-    """Wan2.2 image-to-video (models.WAN_I2V) on the GPU. The first call downloads the weights."""
+    """加载 Wan2.2 图生视频模型；首次运行会下载权重到 Job 的临时模型缓存。"""
     import torch  # GPU-only packages: imported where they're needed
     from diffusers import WanImageToVideoPipeline
 
@@ -249,7 +267,7 @@ def load_video_model() -> WanImageToVideoPipeline:
 
 
 def animate(pipe: WanImageToVideoPipeline, illustration: Path, out: Path) -> None:
-    """Animate the illustration and save a silent MP4."""
+    """把插画作为首帧交给 Wan2.2，生成无声 MP4；声音由之后的 mix 步骤加入。"""
     import torch  # GPU-only packages: imported where they're needed
     from diffusers.utils import export_to_video
 
@@ -265,14 +283,14 @@ def animate(pipe: WanImageToVideoPipeline, illustration: Path, out: Path) -> Non
 
 
 def load_voice() -> KPipeline:
-    """Kokoro text-to-speech for American English (models.KOKORO)."""
+    """加载 Kokoro 英语语音合成模型；问候语文本来自 CSV。"""
     from kokoro import KPipeline  # installed in the worker image and the DevLab, not on a laptop
 
     return KPipeline(lang_code=KOKORO.lang_code, repo_id=KOKORO.model)
 
 
 def speak(voice: KPipeline, text: str, out: Path) -> float:
-    """Say the text, save a 16-bit mono WAV, return its length in seconds."""
+    """把文字转成语音，保存为 16-bit、单声道 WAV，并返回音频时长（秒）。"""
     import numpy as np  # comes with the GPU stack
 
     audio = np.concatenate([np.asarray(chunk) for _, _, chunk in voice(text, voice=KOKORO.voice)])
@@ -288,27 +306,28 @@ def speak(voice: KPipeline, text: str, out: Path) -> float:
 
 
 def pick_music(mood: str) -> Path:
-    """assets/<mood>.mp3 if you add one; otherwise the bundled jingle."""
+    """选择已有的背景音乐文件；这里不会调用音乐生成模型。"""
     track = ASSETS / f"{mood}.mp3"
     return track if track.is_file() else DEFAULT_TRACK
 
 
 def card_seconds(greeting: Path) -> float:
-    """How long the card plays: the clip's length, or the greeting plus half a second if longer."""
+    """计算最终卡片视频时长：至少和动画片段一样长，也要留出完整问候语和半秒余量。"""
     with wave.open(str(greeting)) as f:
         greeting_s = f.getnframes() / f.getframerate()
     return max(WAN_I2V.duration_s, greeting_s + 0.5)
 
 
 def mix(card: Path, clip: Path, greeting: Path, music: Path, out: Path, seconds: float) -> None:
-    """The card with the clip playing in its illustration slot, the spoken greeting and quiet
-    background music -> one MP4 that lasts `seconds`.
+    """用 ffmpeg 合成最终 MP4：静态卡片上播放动画，同时混合问候语和较轻的背景音乐。
 
-    The clip and the music loop, so the card can last longer than the clip.
+    如果总时长超过动画或音乐本身长度，动画和音乐会循环播放。
     """
     import imageio_ffmpeg  # its own ffmpeg binary, the one export_to_video uses
 
     x, y, width, height = SLOT
+    # ffmpeg 输入顺序：0=静态卡片，1=动画，2=问候语，3=背景音乐。
+    # 先把动画缩放到卡片插画区域并叠上去，再把问候语与调低音量的音乐混音。
     graph = (
         f"[1:v]scale={width}:{height}[c];[0:v][c]overlay={x}:{y}[v];"
         f"[3:a]volume={MUSIC_VOLUME}[m];[2:a][m]amix=inputs=2:duration=longest:normalize=0[a]"
@@ -331,7 +350,7 @@ def mix(card: Path, clip: Path, greeting: Path, music: Path, out: Path, seconds:
 
 
 def free_gpu() -> None:
-    """Release the memory of a model you've deleted, before the next model loads."""
+    """删除模型对象后清理显存，避免下一个较大的模型加载时显存不足。"""
     import torch  # GPU-only package: imported where it's needed
 
     gc.collect()
@@ -339,7 +358,7 @@ def free_gpu() -> None:
 
 
 def gpu_name() -> str | None:
-    """The CUDA device name when a GPU is present, otherwise None."""
+    """读取当前 CUDA GPU 名称；没有可用 GPU 时返回 None。"""
     try:
         import torch
 
@@ -349,7 +368,7 @@ def gpu_name() -> str | None:
 
 
 def load_model(step: Step, loader: Callable[[], Any], stats: StepMetrics) -> Any:
-    """Load a step's model once, record load_s, and log how long it took."""
+    """加载某一步的模型一次，记录加载耗时，并把结果写入 Job 日志。"""
     start = time.perf_counter()
     model = loader()
     elapsed = time.perf_counter() - start
@@ -360,7 +379,7 @@ def load_model(step: Step, loader: Callable[[], Any], stats: StepMetrics) -> Any
 
 @contextmanager
 def progress(step: Step, i: int, total: int, kid_id: str, stats: StepMetrics) -> Iterator[None]:
-    """Record the step's latency for this kid and log one line for `nebius ai job logs`."""
+    """计时一个孩子的当前步骤，并输出一行可在 `nebius ai job logs` 中查看的日志。"""
     start = time.perf_counter()
     yield
     elapsed = time.perf_counter() - start
@@ -378,13 +397,15 @@ def run(
     preset: str | None = None,
     billing: Billing | None = None,
 ) -> Path:
-    """Make cards for the first n kids in kids_csv, one step at a time.
+    """按步骤批量处理 CSV 前 n 位孩子，并返回 cards 输出目录。
 
-    Writes <out>/metrics_batch.json and returns the folder that holds cards/<id>/.
+    例如先为所有孩子生成插画，再为所有孩子制作卡片，而不是一个孩子完整做完才处理下一个。
+    每步通过 cards/<id>/ 下的文件交接，最后写入 <out>/metrics_batch.json。
     """
     started_at = datetime.now(timezone.utc).isoformat()
     run_start = time.perf_counter()
     out = Path(out)
+    # 读取输入并为每位孩子准备独立文件夹；Job 中 out 通常位于挂载的 /data 下。
     kids = load_kids(n, kids_csv)
     cards = out / "cards"
     folders = [cards / kid.id for kid in kids]
@@ -393,6 +414,7 @@ def run(
     steps_metrics: dict[Step, StepMetrics] = {Step(s): StepMetrics() for s in steps}
     log(f"{len(kids)} kids from {kids_csv}, steps: {', '.join(steps)}, out: {cards}")
 
+    # 第 1 步：把 CSV 的现成文案和 prompt 整理到 card.json，后续步骤都从这里读取。
     if Step.TEXT in steps:
         stats = steps_metrics[Step.TEXT]
         for i, (kid, folder) in enumerate(zip(kids, folders), 1):
@@ -400,6 +422,7 @@ def run(
                 card = write_text(kid)
                 (folder / "card.json").write_text(card.model_dump_json(indent=2))
 
+    # 第 2 步：Sana 只加载一次，然后依次为整批孩子生成 illustration.png。
     if Step.ILLUSTRATION in steps:
         stats = steps_metrics[Step.ILLUSTRATION]
         pipe = load_model(Step.ILLUSTRATION, load_image_model, stats)
@@ -410,6 +433,7 @@ def run(
         del pipe
         free_gpu()
 
+    # 第 3 步：Pillow 在 CPU 上把插画、名字和祝福语排成 card.png。
     if Step.CARD in steps:
         stats = steps_metrics[Step.CARD]
         for i, folder in enumerate(folders, 1):
@@ -417,6 +441,7 @@ def run(
                 with Image.open(folder / "illustration.png") as illustration:
                     render_card(illustration, read_card(folder)).save(folder / "card.png")
 
+    # 第 4 步：Wan2.2 只加载一次，把每张插画变成无声 clip.mp4。
     if Step.CLIP in steps:
         stats = steps_metrics[Step.CLIP]
         pipe = load_model(Step.CLIP, load_video_model, stats)
@@ -426,6 +451,7 @@ def run(
         del pipe
         free_gpu()
 
+    # 第 5 步：Kokoro 只加载一次，把每条问候语转成 greeting.wav。
     if Step.GREETING in steps:
         stats = steps_metrics[Step.GREETING]
         voice = load_model(Step.GREETING, load_voice, stats)
@@ -435,6 +461,7 @@ def run(
         del voice
         free_gpu()
 
+    # 第 6 步：CPU 上用 ffmpeg 合成最终 card.mp4；音乐来自 pick_music() 选出的现有文件。
     if Step.MIX in steps:
         stats = steps_metrics[Step.MIX]
         for i, folder in enumerate(folders, 1):
@@ -445,6 +472,7 @@ def run(
                 mix(folder / "card.png", folder / "clip.mp4", greeting, music,
                     folder / "card.mp4", seconds)
 
+    # 保存整批运行信息和逐步骤耗时；后续课程 05 会用它计算成本。
     metrics = RunMetrics(
         n=len(kids),
         kids_csv=str(kids_csv),
@@ -503,7 +531,7 @@ def main(
         typer.Option(help="regular or preemptible, matching the Job."),
     ] = None,
 ) -> None:
-    """Make Santa's gift cards for the first N kids, one step at a time."""
+    """命令行入口：默认处理前 10 位孩子并运行全部六步；可用 --n 和重复的 --step 调整。"""
     run(n, out, step or tuple(Step), kids, region, platform, preset, billing)
 
 

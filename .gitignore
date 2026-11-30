@@ -19,3 +19,8 @@ serving_dir
 .DEV/
 .venv/
 runs/
+
+eval "$(ssh-agent -s)"
+eval "$(ssh-agent -s)".pub
+
+notes.md
