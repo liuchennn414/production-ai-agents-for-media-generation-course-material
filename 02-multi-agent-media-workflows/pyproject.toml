@@ -1,0 +1,26 @@
+[project]
+name = "02-multi-agent-media-workflows"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+authors = [
+    { name = "liuchennn414", email = "liuchennn1414@gmail.com" }
+]
+requires-python = ">=3.12, <3.14"
+dependencies = [
+    "ipykernel>=7.4.0",
+    "jupyter>=1.1.1",
+    "pillow>=13.0.0",
+    "python-dotenv>=1.2.4",
+    "requests>=2.34.2",
+]
+
+[project.scripts]
+02-multi-agent-media-workflows = "_02_multi_agent_media_workflows:main"
+
+[tool.uv.build-backend]
+module-name = "_02_multi_agent_media_workflows"
+
+[build-system]
+requires = ["uv_build>=0.13.10,<0.14.0"]
+build-backend = "uv_build"
