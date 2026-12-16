@@ -1,155 +1,191 @@
 ## Homework 2: Media Agent
 
+In this homework, we'll give an agent a GPU. First we'll use a Serverless Endpoint and then a Serverless Job. After that, we'll test a judge and put it in the loop.
+
+We'll use the code from lessons [2.1](../../../../02-multi-agent-media-workflows/01-environment-preparation.md) to [2.4](../../../../02-multi-agent-media-workflows/04-judge-loop.md). You can find all of them in [Module 2](../../../../02-multi-agent-media-workflows/README.md).
+
+> It's possible that your answers won't match exactly. If it's the case, select the closest one.
+
 > [!NOTE]
-> You need the Module 1 setup: a Nebius project with credits and an Object Storage bucket. See [Module 2](../../../../02-multi-agent-media-workflows/README.md).
-> Stop or delete every Endpoint and Job when you're done. A forgotten Endpoint bills while it's RUNNING.
+> Stop or delete every Endpoint and Job when you're done. A forgotten Endpoint bills while it's `RUNNING`.
 
-In this homework, you build an agent that turns a written brief into a short video ad, checks its own keyframe, regenerates it when it isn't good enough, and leaves a trace of every decision.
+## Setup
 
-### The brief
+We'll start from the project folder you have after 2.3 and 2.4. It should contain `gen.py`, `agent_utils.py`, `gpu_utils.py` and `job_gen.py`, plus the `judge-fixtures/` folder and your `.env`.
 
-Save this as `brief.yaml` next to your code. You can change the copy, not the structure.
+We'll use the notebooks [`03-gpu-tools.ipynb`](../../../../02-multi-agent-media-workflows/code/03-gpu-tools.ipynb) and [`04-judge-loop.ipynb`](../../../../02-multi-agent-media-workflows/code/04-judge-loop.ipynb).
 
-```yaml
-product: Byte Brew, a fictional coffee brand
-audience: software developers
-format: 16:9
-shot: a developer at a desk late at night takes the first sip from a Byte Brew cup and relaxes
-must_show: the cup, the developer, a laptop
-must_not: real brand names, logos, readable text or code
+Keep their settings as they are, so don't change the spot H100, Sana, the 832×480 keyframe size and the seed in `gen.py`.
+
+The videos don't show everything the questions use. `MAX_OPTIONS`, the reference verdicts in `CASES` and `Card(max_batches=...)` are only in the notebooks and the lesson pages, so read through the notebooks before you start.
+
+In the 2.3 notebook, replace Emma's idea with this one:
+
+```python
+IDEA = (
+    "Leo's birthday card. Leo, 9, wished for a red bicycle. Show the bicycle with a big bow "
+    "on its handlebars, on a green lawn on a sunny morning, with balloons tied to a fence "
+    "behind it, in a whimsical children's-book style. "
+    "No people, no faces, no text, no logos."
+)
 ```
 
-### Setup
+## Q1. Tool calls with an Endpoint
 
-* One [PydanticAI](https://pydantic.dev/docs/ai/) agent. The LLM and the judge run on [Nebius Token Factory](https://docs.tokenfactory.nebius.com/quickstart). The judge needs a vision model.
-* GPU tools from Module 1, one per role:
-  * Keyframe (text-to-image): Sana by default. Also fine: Qwen-Image, Z-Image-Turbo.
-  * Video (image-to-video): Wan2.2-I2V-A14B.
-* Call the tools as plain functions or over MCP, your choice.
-* Rubric: start from the 2.5 rubric v1 (`rubric.yaml`) or write your own. Give it a version.
-* Use a `.py` script or a notebook.
+Let's run the media agent from section 1 of the 2.3 notebook with the new idea. Keep `finally: stop_endpoints()` around the run.
 
-### Build the agent
+`NamedCallback` prints a `TOOL CALL` line for every tool call.
 
-The agent runs these steps:
+How many tool calls did the agent make?
 
-1. **Plan:** turn `brief.yaml` into an image prompt and a motion prompt
-2. **Keyframe:** generate one image
-3. **Judge:** score it against the brief. Typed verdict with a score, reasons and a fix:
-    * `PASS`: go to video
-    * `RETRY`: generate again with the fix, up to your attempt cap
-    * `WEAK`: stop and keep the keyframe for diagnosis. It never goes to video.
-    * A reply that doesn't parse: ask the judge again. That's not a new generation, and it never counts as `PASS`.
-4. **Video:** image-to-video from the `PASS` keyframe, as a long-running tool (2.4):
-    * Submit with `POST /v1/videos`, poll `GET /v1/videos/{video_id}`, download the content, copy it to your bucket, then delete it from the Endpoint
-    * The ticket holds the Endpoint ID and the video ID. Write it with state `intent` before you submit, and save the video ID right after.
-5. **Check:** the video file exists, and its duration and resolution match what you requested
+- 1
+- 3
+- 5
+- 7
 
-### Show recovery with a fixture
+## Q2. Images from a Job
 
-Make one keyframe that breaks the brief on purpose: for example, generate it without the cup, or with readable text on the screen. Save it as `fixture_keyframe.png` and write down the verdict you expect (`RETRY`).
+The Job tool takes at most `MAX_OPTIONS = 4` prompts. Let's see what happens when we ask the agent for more.
 
-Start one run with the fixture as attempt 1. The judge must return `RETRY`, and the loop must regenerate until it gets `PASS`. Your normal run may pass on the first attempt; that's fine.
+In section 2 of the 2.3 notebook, change the first line of `job_instructions`:
 
-### Requirements
+```python
+Write 6 different prompts for the idea and generate them with one call to
+generate_keyframe_options.
+```
 
-* Recovery from the fixture, visible in the trace
-* At most 2 video generations in the whole homework, including retries. Video is the most expensive asset.
-* A second identical call to any GPU tool is a cache hit, not a new generation (2.2). The cache key includes the content hash of the keyframe you pass to the video model.
-* Every model request, tool call and check writes one event to `events.jsonl` with: `event_id`, `kind`, `name`, `call_id`, `workload` and `workload_id`, `attempt`, `verdict`, `t_gen_s`, `cost_usd`. Judge events also carry `rubric_version`, `judge_model` and `reasons`.
-* Watch the final video once yourself, and write one sentence on whether it matches the brief. The judge only saw the keyframe.
+Now run the Job agent with the new idea and watch the `TOOL CALL` lines. The tool refuses the first call with a `ModelRetry`, and no Job starts for it.
 
-### Compute the cost per video
+The Job tool adds every image it makes to the `options` list, so check `len(options)` after the run.
 
-Use the Module 1 terms. See [1.5](../../../../01-consistent-media-generation-on-serverless-gpus/05-measuring-costs.md).
+How many images did the Jobs make?
 
-* For every GPU generation, including rejected keyframes: `c = rate × t_gen`. For the video, `t_gen` runs from submit to `completed`, so it includes queue time.
-* For every LLM and judge call: tokens × the Token Factory price per token
-* Charge each execution once, on the event that paid for it. Cache hits, status polls and checks cost $0.
-* Marginal cost per video: the sum of `cost_usd` over the run, split by step. The fixture run doesn't count.
-* Rejected share: `t_gen` of keyframes that didn't get `PASS` ÷ `t_gen` of all GPU generations in the run
+- 0
+- 4
+- 6
+- 10
 
-The marginal cost assumes running, ready Endpoints. Startup, readiness wait and idle time are fixed costs; report them separately if you measured them, and don't add them to the marginal cost. Rates: [Nebius pricing](https://docs.nebius.com/compute/resources/pricing).
+## Q3. Cost per image with a Job
 
-### Optional
+`generate_keyframe_options` measures how long the Job ran and keeps it in `seconds`. Let's print this value.
 
-* Kill the agent while the video is pending, resume it with the run ID, and check the trace for a second video generation. Then try a kill right after submit, before the video ID is saved, and see what your reconcile step does (2.4).
-* Run the same brief with one agent and with a planner plus a separate reviewer agent, and compare steps and cost (2.5)
+A Job bills only while it runs, and the H100 spot price from 1.5 is $2.07 per hour.
 
-### Question 1
+Now we can compute the cost of one image:
 
-Did you build an agent, a workflow or a hybrid for this brief? Why? Two or three sentences.
+```python
+job_cost = seconds / 3600 * 2.07
+cost_per_image = job_cost / len(paths)
+```
 
-### Question 2
+What did one image from the Q2 Job cost, in USD?
 
-Which image model did you use for the keyframe?
+- $0.003
+- $0.03
+- $0.10
+- $0.30
 
-- Sana
-- Qwen-Image
-- Z-Image-Turbo
+## Q4. Judging with a shorter brief
 
-### Question 3
+Go back to the 2.4 notebook. The judge only checks what the brief says.
 
-How did your agent call the GPU tools?
+Remove "readable text or letters" and "logos or brand names" from the "Must not show" line of the brief:
 
-- Plain Python functions
-- Over MCP
-- Both
+```text
+Must not show: people or faces
+```
 
-### Question 4
+Run the cells from the brief down to the judge again, so `IMAGE_JUDGE` has the new brief.
 
-What did the judge return on your fixture keyframe?
+We want everyone to use the same judge, so set it to the model from 2.2:
 
-- `RETRY`
-- `WEAK`
-- `PASS`
-- The reply didn't parse
+```python
+image_judge = image_judge_for(token_factory_model(MODEL_NAME))
+```
 
-### Question 5
+Run the judge once on each of the 3 test images in `CASES`.
 
-How many keyframe attempts did your normal run need before the judge returned `PASS`?
+How many of the 3 images got `PASS`?
 
-### Question 6
+- 0
+- 1
+- 2
+- 3
 
-How many steps did your normal run take, counting model requests and tool calls?
+## Q5. Judge consistency
 
-### Question 7
+Put the full "Must not show" line back into the brief, then run the cells from the brief down to the judge again. Set the judge to `MODEL_NAME` like we did in Q4.
 
-What was your marginal cost per video, in USD?
+Next, we'll run the judge 5 times on each of the 3 test images in `CASES`, which gives us 15 calls in total.
 
-### Question 8
+Let's count the verdicts that match the reference verdict in `CASES`:
 
-Which step cost the most?
+```python
+matches = 0
+for name, expected in CASES.items():
+    for _ in range(5):
+        result = await judge(image_judge, FIXTURES / name)
+        matches += result.output.verdict == expected
+```
 
-- Plan (LLM)
-- Keyframe image
-- Judge
-- Video
+How many of the 15 verdicts match the reference?
 
-### Question 9
+- 5
+- 9
+- 12
+- 15
 
-What was your rejected share, in percent?
+## Q6. Reviews with one batch
 
-### Question 10
+For the last question, we'll run the review-and-retry loop from section 4 of the 2.4 notebook.
 
-Link to your repository with the code, `brief.yaml`, `fixture_keyframe.png`, `events.jsonl` and the final video.
+This time, give the card only one keyframe batch:
+
+```python
+card = Card(max_batches=1)
+result = await media_agent.run(brief, deps=card, event_stream_handler=NamedCallback(media_agent))
+```
+
+With the replay, the first batch has the two images that break the brief. The tools refuse a second batch and refuse a video without a `PASS`.
+
+How many reviews are in `card.reviews` after the run?
+
+- 1
+- 2
+- 3
+- 4
+
+Check `card.clips` too and see if a video was made.
+
+## Cleanup
+
+When you're done, let's check that nothing is running:
+
+```bash
+nebius ai endpoint list
+nebius ai job list
+```
+
+You should see that no Endpoint is `RUNNING` and no Job is unfinished. Delete what's left with the "Clean up" cell from 2.3.
 
 ## Learning in Public
 
-Share your video and one thing your agent's trace taught you in a short post. Tag DataTalksClub and Nebius, and submit the post link with your homework. Don't share credentials, Endpoint tokens or bucket keys.
+After the questions, make the agent work for your own idea from Homework 1. Use your model as the GPU tool and give the judge your own brief.
 
-See the [learning in public guide](https://datatalks.club/docs/courses/zoomcamp-logistics/learning-in-public/) for more ideas.
+Write a short post with your assets and something your judge caught or missed. Tag DataTalksClub and Nebius, and submit the post link with your homework. Don't share credentials, Endpoint tokens or bucket keys.
 
-### Example post for LinkedIn
+You can find more ideas in the [learning in public guide](https://datatalks.club/docs/courses/zoomcamp-logistics/learning-in-public/).
+
+You can start from this example post for LinkedIn:
 
 ```text
 Completed Module 2 of Production AI Agents for Generative Media!
 
-I built an agent that turns a brief into a short video ad (attached).
-It planned, generated, judged and regenerated: <N> keyframe attempts before PASS,
-<M> steps in total, $<cost> per video.
+I gave an agent its own GPU: it starts a serverless Endpoint, generates an image and stops it,
+or runs a Job that makes several images and stops by itself. One image from a Job cost $<X>.
 
-What surprised me: <one thing from the trace>.
+Then a separate judge checks each image against a brief before anything is kept.
+On my own idea, the judge <caught / missed>: <one thing>.
 
 My code: <LINK>
 
@@ -158,5 +194,8 @@ My code: <LINK>
 
 ## Submit the results
 
-* Submit your results here: https://courses.datatalks.club/production-ai-agents-generative-media/homework/module2
-* All questions are about your own run. Any honest answer counts.
+When you have all the answers, submit them on the course platform:
+
+* Submit your results in the [homework form](https://datatalks.club/courses/production-ai-agents-generative-media/2026/homework/module2)
+* Add the link to your code, which is the notebooks with your runs
+* It's possible that your answers won't match exactly. If it's the case, select the closest one.
