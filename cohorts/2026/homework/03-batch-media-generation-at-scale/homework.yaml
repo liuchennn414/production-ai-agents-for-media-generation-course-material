@@ -1,0 +1,38 @@
+schema_version: 2
+content_id: bbf63e5f-0270-4539-9c1d-f11d7c6ba0c0
+slug: module3
+title: "Homework 3: Factory Scale Challenge"
+instructions_path: homework.md
+due_at: "2026-12-21T23:59:59Z"
+initial_state: closed
+form:
+  homework_url: true
+  time_spent_lectures: true
+  time_spent_homework: true
+  faq_contribution: true
+  learning_in_public_cap: 7
+questions:
+  - content_id: 5ac443cb-493c-4b7e-a98a-86bee9563bb4
+    id: q1
+    type: free_form
+    answer_type: any
+    prompt: "How many minutes elapsed from the first Job submission to the end of your run?"
+    points: 1
+  - content_id: 4d406a68-1d7d-44c4-a421-183d68d1c7b5
+    id: q2
+    type: free_form
+    answer_type: any
+    prompt: "What was the highest number of Spot Jobs running at the same time? Enter 1 if you ran them one at a time."
+    points: 1
+  - content_id: ca4e7b8f-e159-4e6d-8119-2ea056f4f8ed
+    id: q3
+    type: free_form
+    answer_type: any
+    prompt: "What was the estimated cost of the illustration run, including recovery and reviews, in USD?"
+    points: 1
+  - content_id: 297ed75e-d3ba-4a2f-911e-622e699ba6f2
+    id: q4
+    type: free_form
+    answer_type: any
+    prompt: "How many previously saved pictures did the replacement Job draw again? Enter 0 if it skipped them all."
+    points: 1
